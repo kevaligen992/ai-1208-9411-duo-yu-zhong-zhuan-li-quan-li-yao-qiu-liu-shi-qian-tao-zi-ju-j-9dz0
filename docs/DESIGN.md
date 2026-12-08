@@ -4,7 +4,7 @@
 
 `patent_claim_parser` parses streaming multilingual patent claim sets (Chinese, English, Japanese, and German) into structured independent/dependent claim trees with nested sub-clause spans and exact source byte/codepoint offsets.
 
-The package is structured as eight independent domain modules arranged in a strict directed acyclic graph (DAG), coordinated by `runtime.py` and exposed over both CLI (`cli.py`) and HTTP (`server.py`).
+The package is structured as nine independent domain modules arranged in a strict directed acyclic graph (DAG), coordinated by `runtime.py` and exposed over both CLI (`cli.py`) and HTTP (`server.py`).
 
 ## Module Dependency DAG
 
@@ -14,8 +14,14 @@ Layer 1: clause_scanner (offset_decoder) | malformed_claims (offset_decoder, pat
 Layer 2: dependency_fsm (offset_decoder, clause_scanner, patent_repo, malformed_claims)
 Layer 3: antecedent_check (dependency_fsm, patent_repo, malformed_claims)
 Layer 4: boundary_eval (offset_decoder, clause_scanner, dependency_fsm, antecedent_check, malformed_claims, patent_repo)
+Layer 5: amendment_publish (dossier_intake, offset_decoder, clause_scanner, dependency_fsm,
+                            antecedent_check, malformed_claims, patent_repo, boundary_eval)
 Top:     runtime -> cli, server
 ```
+
+`amendment_publish` also ships import aliases `patent_claim_parser.amendment`,
+`patent_claim_parser.amendment_service`, `patent_claim_parser.publication`, and
+`patent_claim_parser.correction`.
 
 ## Core Processing Pipeline
 
@@ -26,3 +32,4 @@ Top:     runtime -> cli, server
 5. **Antecedent & Reference Validation (`antecedent_check`)**: Evaluates dependency references (single, list, and range references), checks antecedent basis across ancestor claims, rejects forward references and dependency cycles, and applies jurisdiction-specific multiple-dependent-on-multiple-dependent rules. Supports both `EARLY_EMIT` and `FULL_CLAIM_SET` emission policies.
 6. **Rule Version Propagation & Session Invalidation (`patent_repo` + `malformed_claims`)**: `patent_repo` persists jurisdiction rule versions in SQLite WAL mode with optimistic concurrency control (`revision`). When an operator updates a jurisdiction rule version via `POST /api/v1/jurisdictions`, active dossier sessions pinned to older revisions are invalidated in `patent_repo` and recorded in `malformed_claims`, preventing mixed-version validation results.
 7. **Equivalence, Benchmark & Fuzz Verification (`boundary_eval`)**: Verifies 1-byte / random-cut / whole-text equivalence and exact source slice round-tripping, measures throughput/P95 latency/`tracemalloc` peak memory, and runs adversarial fuzz corpora.
+8. **Amendment Publication Adjudication (`amendment_publish`)**: Reuses the segmented intake and parse pipeline for each 补正 draft, fingerprints the canonical reference chain, and rules `KEEP_PUBLICATION_NUMBER` vs `FULL_REPLACE`. It merges drafts onto the current publishable set with claim-level approval continuity, computes the withdrawal closure (explicit parent + transitive dependents) into the single consolidated withdrawal record, and persists publication/withdrawal/amendment records atomically in SQLite. Idempotency keys, content-hash replay fencing, and a monotonic per-case sequence high-water mark prevent duplicate publication records and late old-draft write-back; replay benchmarks guard throughput and peak memory. See [AMENDMENT.md](AMENDMENT.md).

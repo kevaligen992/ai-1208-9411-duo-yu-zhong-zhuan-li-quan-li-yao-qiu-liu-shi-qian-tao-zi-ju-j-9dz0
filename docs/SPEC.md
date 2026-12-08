@@ -56,3 +56,14 @@ Each jurisdiction (`CNIPA`, `USPTO`, `EPO`, `JPO`) stores an immutable revisione
 - Jurisdiction rule updates require `expected_revision` matching the stored revision; mismatches fail with HTTP `409 Conflict` (`OptimisticLockError`).
 - Claim-tree commits require an `idempotency_key`: identical `(idempotency_key, payload_hash)` replays return the prior committed record; identical key with divergent payload fails with `IdempotencyConflictError`.
 - Updating a jurisdiction rule automatically invalidates active sessions pinned to older revisions.
+
+## Amendment Publication Workflow (`amendment_publish`)
+
+- Amendments are segmented byte chunks processed through the same bounded intake and parser pipeline; arbitrary chunk splits yield identical claim order, positions, and dual offsets.
+- Reference chain signature is the canonical SHA-256 of `claim_number -> sorted referenced claim numbers`.
+- Adjudication strategies: `INITIAL` (first publication `PUB-<case>-0001`), `KEEP_PUBLICATION_NUMBER` (chain unchanged; reuse the publication number with `revision + 1`), `FULL_REPLACE` (chain changed or withdrawal closure non-empty; mint `PUB-<case>-<ordinal>` with `replaces_publication_no`).
+- Withdrawal directives (`withdrawals`, `withdrawal_text`, or multilingual prose) remove explicit parent claims and their transitive dependents from the publishable set; the single consolidated `WithdrawalRecord` records `EXPLICIT_WITHDRAWAL` and `PARENT_WITHDRAWAL_CASCADE` items. Unaffected clauses retain `APPROVED` status and original publication provenance.
+- Replay fencing: same `(idempotency_key, payload_hash)` returns the stored `AmendmentResult`; identical content under a new token without a sequence replays the prior draft; a new draft with `seq <= applied_seq` raises `StaleAmendmentError` (`STALE_AMENDMENT`, HTTP 409) and never mutates the current set.
+- New SQLite tables: `amendment_cases`, `amendment_records` (idempotency key PRIMARY KEY), `publication_records` (publication number PRIMARY KEY), `withdrawal_records` (one per case), `amendment_audit`; case pointer + records commit atomically via `commit_amendment_application`.
+- New error codes: `AMENDMENT_EMPTY`, `STALE_AMENDMENT`, `AMENDMENT_IDEMPOTENCY_CONFLICT`, `AMENDMENT_NOT_FOUND`, `INVALID_AMENDMENT_REQUEST`.
+- Repeated same-draft replays must satisfy the throughput and `tracemalloc` peak-memory guards exposed by `AmendmentPublicationService.benchmark_replay` (test thresholds: `> 100 replays/s`, peak `< 64 MiB`).

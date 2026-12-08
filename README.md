@@ -14,6 +14,7 @@ Multilingual streaming patent claim nested-clause parser and exact UTF-8 byte/co
 - **SQLite WAL Persistence (`patent_repo`)**: Persists versioned jurisdiction examination rules (`CNIPA`, `USPTO`, `EPO`, `JPO`) with optimistic locking, idempotent claim-tree commits, dossier checkpoints, and stale session invalidation logs.
 - **Intake Backpressure (`dossier_intake`)**: Manages concurrent patent dossier streams with bounded buffers, high-watermark backpressure, and idempotent sequence tracking.
 - **Boundary Verification & Benchmarks (`boundary_eval`)**: Verifies 1-byte vs random-cut vs whole-text equivalence and exact offset invariants, runs throughput/P95/`tracemalloc` benchmarks, and executes multilingual fuzzing.
+- **Amendment Publication Adjudication (`amendment_publish`)**: Routes 补正 drafts through the same segmented chunk intake and parser pipeline, diffs the canonical reference chain against the current publication, and rules `KEEP_PUBLICATION_NUMBER` (chain unchanged, same 发布号 + revision bump) vs `FULL_REPLACE` (chain changed or withdrawal closure, new 发布号). Per case the review side receives exactly one current publishable claim set and one consolidated withdrawal record; late old-draft replays are sequence/content fenced and never write replaced clauses back; withdrawing a parent removes the parent and every transitive dependent while unaffected independent clauses keep their original 核定; same-draft resubmission and checkpoint resume are idempotent in SQLite; repeated replays keep throughput and peak-memory bounds.
 
 ## Quick Start
 
@@ -29,6 +30,9 @@ PYTHONPATH=src python3 -m unittest discover -s tests -p "test_*.py" -v
 PYTHONPATH=src python3 -m patent_claim_parser.cli demo
 PYTHONPATH=src python3 -m patent_claim_parser.cli bench --chunks 1500
 PYTHONPATH=src python3 -m patent_claim_parser.cli fuzz --seed 42 --cases 40
+PYTHONPATH=src python3 -m patent_claim_parser.cli amend-demo
+PYTHONPATH=src python3 -m patent_claim_parser.cli amend-bench --repeats 300
+PYTHONPATH=src python3 -m patent_claim_parser.cli amend --case-id CASE-1 --text "1. ..." --idempotency-key draft-1 --seq 2
 PYTHONPATH=src python3 -m patent_claim_parser.cli serve --host 0.0.0.0 --port 8000
 ```
 
@@ -48,3 +52,11 @@ curl -fsS http://127.0.0.1:18310/routes
 - `POST /api/v1/dossiers/<id>/chunks`: Ingest a UTF-8 or base64 byte chunk (optional `is_eof: true`)
 - `GET /api/v1/dossiers/<id>/claims`: Fetch parsed claim tree, validation findings, offsets, and quarantine report
 - `POST /api/v1/jurisdictions`: Update a jurisdiction rule version (optimistic lock on `expected_revision`) and invalidate stale sessions
+- `POST /api/v1/amendments`: Submit a segmented amendment draft (`text`, `chunks`/`chunks_b64`, or `chunk_b64`; optional `seq`, `idempotency_key`, `withdrawals`, `withdrawal_text`) and receive the keep/replace adjudication
+- `GET /api/v1/amendments?case_id=<id>`: List amendment submission records for a case
+- `POST /api/v1/cases/<id>/amendments`: Case-scoped amendment submission (same behavior as `POST /api/v1/amendments`)
+- `GET /api/v1/cases/<id>/review`: The single publishable claim set plus the single consolidated withdrawal record for the review side
+- `GET /api/v1/cases/<id>/publications`: List publication records (original number lineage and full replacements)
+- `GET /api/v1/cases/<id>/withdrawals`: Fetch the consolidated withdrawal record
+
+The amendment workflow and its adjudication rules are documented in [docs/AMENDMENT.md](docs/AMENDMENT.md).

@@ -110,6 +110,72 @@ class PatentRepository:
                     reason TEXT NOT NULL,
                     invalidated_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS amendment_cases (
+                    case_id TEXT PRIMARY KEY,
+                    jurisdiction TEXT NOT NULL,
+                    current_publication_no TEXT,
+                    current_revision INTEGER NOT NULL DEFAULT 0,
+                    applied_seq INTEGER NOT NULL DEFAULT 0,
+                    last_amendment_id TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS amendment_records (
+                    idempotency_key TEXT PRIMARY KEY,
+                    amendment_id TEXT NOT NULL,
+                    case_id TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    payload_hash TEXT NOT NULL,
+                    strategy TEXT NOT NULL,
+                    publication_no TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    result_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_amendment_records_case
+                    ON amendment_records(case_id, seq);
+
+                CREATE TABLE IF NOT EXISTS publication_records (
+                    publication_no TEXT PRIMARY KEY,
+                    case_id TEXT NOT NULL,
+                    ordinal INTEGER NOT NULL,
+                    revision INTEGER NOT NULL,
+                    strategy TEXT NOT NULL,
+                    amendment_id TEXT,
+                    amendment_seq INTEGER NOT NULL DEFAULT 0,
+                    replaces_publication_no TEXT,
+                    chain_signature TEXT NOT NULL,
+                    claim_set_json TEXT NOT NULL,
+                    withdrawal_record_json TEXT NOT NULL,
+                    payload_hash TEXT NOT NULL,
+                    idempotency_key TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_publication_records_case
+                    ON publication_records(case_id, ordinal);
+
+                CREATE TABLE IF NOT EXISTS withdrawal_records (
+                    record_id TEXT PRIMARY KEY,
+                    case_id TEXT NOT NULL UNIQUE,
+                    publication_no TEXT NOT NULL,
+                    revision INTEGER NOT NULL,
+                    record_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS amendment_audit (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    case_id TEXT NOT NULL,
+                    amendment_id TEXT,
+                    event TEXT NOT NULL,
+                    detail TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_amendment_audit_case
+                    ON amendment_audit(case_id, id);
                 """
             )
             now = _utc_now()
@@ -450,6 +516,247 @@ class PatentRepository:
             )
             for r in rows
         ]
+
+    # ------------------------------------------------------------------
+    # Amendment publication workflow persistence
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_dict(row: sqlite3.Row | None) -> dict[str, object] | None:
+        return dict(row) if row is not None else None
+
+    def get_amendment_case(self, case_id: str) -> dict[str, object] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM amendment_cases WHERE case_id = ?",
+                (case_id,),
+            ).fetchone()
+        return self._row_to_dict(row)
+
+    def get_amendment_record(self, idempotency_key: str) -> dict[str, object] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM amendment_records WHERE idempotency_key = ?",
+                (idempotency_key,),
+            ).fetchone()
+        return self._row_to_dict(row)
+
+    def list_amendment_records(self, case_id: str) -> list[dict[str, object]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM amendment_records WHERE case_id = ? ORDER BY seq ASC, rowid ASC",
+                (case_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_publication_record(self, publication_no: str) -> dict[str, object] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM publication_records WHERE publication_no = ?",
+                (publication_no,),
+            ).fetchone()
+        return self._row_to_dict(row)
+
+    def get_current_publication(self, case_id: str) -> dict[str, object] | None:
+        case = self.get_amendment_case(case_id)
+        if case is None or not case.get("current_publication_no"):
+            return None
+        return self.get_publication_record(str(case["current_publication_no"]))
+
+    def list_publication_records(self, case_id: str) -> list[dict[str, object]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM publication_records WHERE case_id = ? ORDER BY ordinal ASC, revision ASC",
+                (case_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_withdrawal_record(self, case_id: str) -> dict[str, object] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM withdrawal_records WHERE case_id = ?",
+                (case_id,),
+            ).fetchone()
+        return self._row_to_dict(row)
+
+    def list_amendment_audit(self, case_id: str) -> list[dict[str, object]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM amendment_audit WHERE case_id = ? ORDER BY id ASC",
+                (case_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def commit_amendment_application(
+        self,
+        *,
+        case_row: dict[str, object],
+        publication_row: dict[str, object],
+        withdrawal_row: dict[str, object],
+        amendment_row: dict[str, object] | None = None,
+        audit_row: dict[str, object] | None = None,
+    ) -> None:
+        """Atomically persist case pointer, publication, withdrawal ledger, amendment, audit.
+
+        ``publication_row`` / ``withdrawal_row`` JSON fields may be Python objects and
+        are canonicalized here. The publication/withdrawal rows are upserted so a
+        KEEP strategy reuses the same publication number row while FULL_REPLACE
+        inserts a fresh number.
+        """
+
+        def _json(value: object) -> str:
+            if isinstance(value, str):
+                return value
+            return json.dumps(value, sort_keys=True, ensure_ascii=False)
+
+        now = _utc_now()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    """
+                    INSERT INTO amendment_cases (
+                        case_id, jurisdiction, current_publication_no, current_revision,
+                        applied_seq, last_amendment_id, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(case_id) DO UPDATE SET
+                        jurisdiction = excluded.jurisdiction,
+                        current_publication_no = excluded.current_publication_no,
+                        current_revision = excluded.current_revision,
+                        applied_seq = excluded.applied_seq,
+                        last_amendment_id = excluded.last_amendment_id,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        case_row["case_id"],
+                        str(case_row["jurisdiction"]).strip().upper(),
+                        case_row.get("current_publication_no"),
+                        int(case_row.get("current_revision", 0)),
+                        int(case_row.get("applied_seq", 0)),
+                        case_row.get("last_amendment_id"),
+                        case_row.get("created_at", now),
+                        case_row.get("updated_at", now),
+                    ),
+                )
+
+                if amendment_row is not None:
+                    self._conn.execute(
+                        """
+                        INSERT INTO amendment_records (
+                            idempotency_key, amendment_id, case_id, seq, payload_hash,
+                            strategy, publication_no, status, result_json, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            amendment_row["idempotency_key"],
+                            amendment_row["amendment_id"],
+                            amendment_row["case_id"],
+                            int(amendment_row["seq"]),
+                            amendment_row["payload_hash"],
+                            amendment_row["strategy"],
+                            amendment_row["publication_no"],
+                            amendment_row.get("status", "APPLIED"),
+                            _json(amendment_row.get("result_json", {})),
+                            amendment_row.get("created_at", now),
+                        ),
+                    )
+
+                self._conn.execute(
+                    """
+                    INSERT INTO publication_records (
+                        publication_no, case_id, ordinal, revision, strategy,
+                        amendment_id, amendment_seq, replaces_publication_no,
+                        chain_signature, claim_set_json, withdrawal_record_json,
+                        payload_hash, idempotency_key, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(publication_no) DO UPDATE SET
+                        revision = excluded.revision,
+                        strategy = excluded.strategy,
+                        amendment_id = excluded.amendment_id,
+                        amendment_seq = excluded.amendment_seq,
+                        replaces_publication_no = excluded.replaces_publication_no,
+                        chain_signature = excluded.chain_signature,
+                        claim_set_json = excluded.claim_set_json,
+                        withdrawal_record_json = excluded.withdrawal_record_json,
+                        payload_hash = excluded.payload_hash,
+                        idempotency_key = excluded.idempotency_key,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        publication_row["publication_no"],
+                        publication_row["case_id"],
+                        int(publication_row["ordinal"]),
+                        int(publication_row["revision"]),
+                        publication_row["strategy"],
+                        publication_row.get("amendment_id"),
+                        int(publication_row.get("amendment_seq", 0)),
+                        publication_row.get("replaces_publication_no"),
+                        publication_row["chain_signature"],
+                        _json(publication_row.get("claim_set", [])),
+                        _json(publication_row.get("withdrawal_record", {})),
+                        publication_row["payload_hash"],
+                        publication_row.get("idempotency_key"),
+                        publication_row.get("created_at", now),
+                        publication_row.get("updated_at", now),
+                    ),
+                )
+
+                self._conn.execute(
+                    """
+                    INSERT INTO withdrawal_records (
+                        record_id, case_id, publication_no, revision, record_json, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(record_id) DO UPDATE SET
+                        publication_no = excluded.publication_no,
+                        revision = excluded.revision,
+                        record_json = excluded.record_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        withdrawal_row["record_id"],
+                        withdrawal_row["case_id"],
+                        withdrawal_row["publication_no"],
+                        int(withdrawal_row.get("revision", 1)),
+                        _json(withdrawal_row.get("record", {})),
+                        withdrawal_row.get("updated_at", now),
+                    ),
+                )
+
+                if audit_row is not None:
+                    self._conn.execute(
+                        """
+                        INSERT INTO amendment_audit (case_id, amendment_id, event, detail, created_at)
+                        VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (
+                            audit_row["case_id"],
+                            audit_row.get("amendment_id"),
+                            audit_row["event"],
+                            audit_row.get("detail", ""),
+                            audit_row.get("created_at", now),
+                        ),
+                    )
+
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def append_amendment_audit(
+        self,
+        case_id: str,
+        event: str,
+        detail: str = "",
+        amendment_id: str | None = None,
+    ) -> None:
+        """Append a standalone audit event (e.g. a rejected stale replay)."""
+        now = _utc_now()
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO amendment_audit (case_id, amendment_id, event, detail, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (case_id, amendment_id, event, detail, now),
+            )
 
     @staticmethod
     def _row_to_rule(row: sqlite3.Row) -> JurisdictionRuleVersion:
